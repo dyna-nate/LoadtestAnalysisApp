@@ -14,6 +14,7 @@ import { useSettings } from "../context/SettingsContext";
 import { useFilters } from "../context/FilterContext";
 import { isWorse, type MetricThreshold } from "../utils/thresholds";
 import { normalizeNaKeptn } from "../utils/sloData";
+import { logger } from "../utils/logger";
 
 const COLOR_WORSE  = "#e8323e";
 const US_TO_MS     = 0.001; // dt.service.request.response_time is in microseconds
@@ -73,6 +74,12 @@ interface GroupedEntity {
   test_start: string;
   test_end: string;
 }
+
+/** Kubernetes workload info resolved at view time (smartscape time travel) for services with no PROCESS edges. */
+interface K8sInfo { container: string; workload: string; namespace: string; }
+
+const asId = (v: unknown): string => (Array.isArray(v) ? String(v[0] ?? "") : typeof v === "string" ? v : "");
+const quoteList = (ids: string[]) => ids.map((id) => `"${id}"`).join(", ");
 
 interface InfraRow extends GroupedEntity {
   primary: EntityMetrics;
@@ -336,6 +343,7 @@ export const InfrastructurePanel: React.FC = () => {
   const [hiddenLabels,  setHiddenLabels]  = useState<Set<string>>(new Set());
   const [metricsMap,    setMetricsMap]    = useState<Map<string, EntityMetrics>>(new Map());
   const [metricsLoading, setMetricsLoading] = useState(false);
+  const [k8sInfo, setK8sInfo] = useState<Map<string, K8sInfo>>(new Map());
   const [hiddenCols, setHiddenColsState] = useState<Set<string>>(() => {
     try { const s = localStorage.getItem(INFRA_HIDDEN_KEY); if (s) return new Set(JSON.parse(s) as string[]); } catch {}
     return new Set<string>();
@@ -415,7 +423,7 @@ export const InfrastructurePanel: React.FC = () => {
 
   // Resolve process group instance display names via DQL
   const processNameQuery = useMemo(() => {
-    const ids = [...new Set(allParsedEntities.map((e) => e.process_id_classic))];
+    const ids = [...new Set(allParsedEntities.map((e) => e.process_id_classic).filter(Boolean))];
     if (ids.length === 0) return "fetch logs | limit 0";
     const idList = ids.map((id) => `"${id}"`).join(", ");
     return `fetch dt.entity.process_group_instance, from: now()-365d | filter in(id, {${idList}}) | fields id, entity.name`;
@@ -478,7 +486,8 @@ export const InfrastructurePanel: React.FC = () => {
     setMetricsLoading(true);
     const allTests: TestExecution[] = [primaryTest, ...compareTests];
     const serviceIds  = [...new Set(filteredEntities.map((e) => e.service_id))];
-    const processIds  = [...new Set(filteredEntities.flatMap((e) => e.process_ids))];
+    const processIds  = [...new Set(filteredEntities.flatMap((e) => e.process_ids).filter(Boolean))];
+    const noProcessSvcIds = [...new Set(filteredEntities.filter((e) => e.process_ids.every((p) => !p)).map((e) => e.service_id))];
 
     // Build deduplicated tech metric queries needed for the visible entities (keyed by metricKey)
     const techQueryDefs = new Map<string, { def: TechMetricDef; entityIds: string[] }>();
@@ -520,6 +529,73 @@ export const InfrastructurePanel: React.FC = () => {
         `from: "${from}", to: "${to}", by: { dt.entity.process_group_instance } ` +
         `| filter in(dt.entity.process_group_instance, {${pidList}})`
       );
+
+      // Services with no PROCESS edge (typically Kubernetes): resolve container -> workload with smartscape
+      // time travel over THIS test's window (the live smartscape no longer has pods that have since rolled),
+      // then read container CPU/memory from the Kubernetes container metrics.
+      const k8sCpuBySvc = new Map<string, number | null>();
+      const k8sMemBySvc = new Map<string, number | null>();
+      const k8sInfoBySvc = new Map<string, K8sInfo>();
+      if (noProcessSvcIds.length > 0) {
+        const run = async (query: string) =>
+          ((await queryExecutionClient.queryExecute({ body: { query, requestTimeoutMilliseconds: 30000 } })).result?.records ?? []) as Record<string, unknown>[];
+        try {
+          const sids = noProcessSvcIds.map((id) => `toSmartscapeId("${id}")`).join(", ");
+          const links = await run(
+            `smartscapeEdges "*", from: "${from}", to: "${to}" ` +
+            `| filter in(source_id, {${sids}}) | filter type == "runs_on" and target_type == "CONTAINER" ` +
+            `| fieldsAdd service_id = toString(source_id), container_id = target_id ` +
+            `| lookup [smartscapeNodes CONTAINER, from: "${from}", to: "${to}" | fields id, name, id_classic], ` +
+            `sourceField: container_id, lookupField: id, prefix: "c." ` +
+            `| fields service_id, container = c.name, cgi = c.id_classic | dedup service_id, cgi`
+          );
+          const cgiIds = [...new Set(links.map((r) => asId(r["cgi"])).filter(Boolean))];
+          const appByCgi = new Map<string, string>();
+          if (cgiIds.length > 0) {
+            const ents = await run(
+              `fetch dt.entity.container_group_instance, from: now()-365d | filter in(id, {${quoteList(cgiIds)}}) ` +
+              `| fieldsAdd app = belongs_to[dt.entity.cloud_application] | fields id, app`
+            );
+            for (const r of ents) appByCgi.set(asId(r["id"]), asId(r["app"]));
+          }
+          const appIds = [...new Set([...appByCgi.values()].filter(Boolean))];
+          const metricByKey = new Map<string, { cpuMc: number | null; reqMc: number | null; memBytes: number | null; workload: string; namespace: string }>();
+          if (appIds.length > 0) {
+            const mrecs = await run(
+              `timeseries { cpu = avg(dt.kubernetes.container.cpu_usage), mem = avg(dt.kubernetes.container.memory_working_set), ` +
+              `req = avg(dt.kubernetes.container.requests_cpu) }, from: "${from}", to: "${to}", ` +
+              `by: { dt.entity.cloud_application, k8s.container.name, k8s.workload.name, k8s.namespace.name } ` +
+              `| filter in(dt.entity.cloud_application, {${quoteList(appIds)}})`
+            );
+            for (const r of mrecs) {
+              metricByKey.set(`${asId(r["dt.entity.cloud_application"])}|${asId(r["k8s.container.name"])}`, {
+                cpuMc: arrAvg(r["cpu"] as (number | null)[]),
+                reqMc: arrAvg(r["req"] as (number | null)[]),
+                memBytes: arrAvg(r["mem"] as (number | null)[]),
+                workload: asId(r["k8s.workload.name"]),
+                namespace: asId(r["k8s.namespace.name"]),
+              });
+            }
+          }
+          const bySvc = new Map<string, { cpu: number[]; mem: number[] }>();
+          for (const l of links) {
+            const sid = asId(l["service_id"]);
+            const container = asId(l["container"]);
+            const m = metricByKey.get(`${appByCgi.get(asId(l["cgi"])) ?? ""}|${container}`);
+            if (!sid) continue;
+            k8sInfoBySvc.set(sid, { container, workload: m?.workload ?? container, namespace: m?.namespace ?? "" });
+            const acc = bySvc.get(sid) ?? { cpu: [], mem: [] };
+            // CPU is shown as % of the container's CPU request (millicores used / millicores requested)
+            if (m?.cpuMc != null && m.reqMc != null && m.reqMc > 0) acc.cpu.push((m.cpuMc / m.reqMc) * 100);
+            if (m?.memBytes != null) acc.mem.push(m.memBytes);
+            bySvc.set(sid, acc);
+          }
+          const mean = (a: number[]) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+          for (const [sid, acc] of bySvc) { k8sCpuBySvc.set(sid, mean(acc.cpu)); k8sMemBySvc.set(sid, mean(acc.mem)); }
+        } catch (e) {
+          logger.warn("Kubernetes container lookup failed", e);
+        }
+      }
 
       // Tech-specific scalar queries (one per unique metric key)
       const techDqls = techQueryEntries.map(([, { def, entityIds }]) => {
@@ -583,12 +659,13 @@ export const InfrastructurePanel: React.FC = () => {
         techValueMaps.set(metricKey, valueMap);
       });
 
-      return { test, svcByEntity, cpuByEntity, memByEntity, techValueMaps };
+      return { test, svcByEntity, cpuByEntity, memByEntity, techValueMaps, k8sCpuBySvc, k8sMemBySvc, k8sInfoBySvc };
     };
 
     Promise.all(allTests.map(loadTestMetrics)).then((results) => {
       const newMap = new Map<string, EntityMetrics>();
-      for (const { test, svcByEntity, cpuByEntity, memByEntity, techValueMaps } of results) {
+      for (const { test, svcByEntity, cpuByEntity, memByEntity, techValueMaps, k8sCpuBySvc, k8sMemBySvc, k8sInfoBySvc } of results) {
+        if (test.te_uuid === primaryTest.te_uuid) setK8sInfo(k8sInfoBySvc);
         for (const entity of filteredEntities) {
           const key = `${test.te_uuid}:::${entity.service_id}`;
           const svc = svcByEntity.get(entity.service_id);
@@ -618,8 +695,11 @@ export const InfrastructurePanel: React.FC = () => {
             requestCount: requests,
             errorCount:   errors,
             errorRatePct: requests != null && requests > 0 && errors != null ? (errors / requests) * 100 : null,
-            cpuPct:       procAvg(cpuByEntity),
-            memoryMb:     (() => { const v = procAvg(memByEntity); return v != null ? v / (1024 * 1024) : null; })(),
+            cpuPct:       procAvg(cpuByEntity) ?? k8sCpuBySvc.get(entity.service_id) ?? null,
+            memoryMb:     (() => {
+              const v = procAvg(memByEntity) ?? k8sMemBySvc.get(entity.service_id) ?? null;
+              return v != null ? v / (1024 * 1024) : null;
+            })(),
             techMetrics,
           });
         }
@@ -865,14 +945,14 @@ export const InfrastructurePanel: React.FC = () => {
       cell: ({ value, rowData }) => (
         <div style={{ padding: "4px 12px 4px 0" }}>
           <div style={{ fontWeight: 500 }}>
-            {String(value)}
+            {value ? String(value) : (k8sInfo.get(rowData.service_id)?.workload || serviceNameMap.get(rowData.service_id) || "—")}
             {rowData.process_ids.length > 1 && (
               <span style={{ fontSize: "0.75em", color: "#8e9099", marginLeft: "6px" }}>
                 ({rowData.process_ids.length} processes)
               </span>
             )}
           </div>
-          {serviceNameMap.get(rowData.service_id) && (
+          {(rowData.process_exe || k8sInfo.get(rowData.service_id)) && serviceNameMap.get(rowData.service_id) && (
             <div style={{ fontSize: "0.8em", color: "#c8ccd4" }}>
               {serviceNameMap.get(rowData.service_id)}
             </div>
@@ -888,10 +968,10 @@ export const InfrastructurePanel: React.FC = () => {
       header: "Tech",
       accessor: "tech_type",
       width: "content",
-      cell: ({ value }) => (
+      cell: ({ value, rowData }) => (
         <div style={{ padding: "0 12px" }}>
           <span style={{ fontSize: "0.75em", fontWeight: 600, padding: "2px 6px", background: "rgba(110,145,230,0.15)", borderRadius: "4px", whiteSpace: "nowrap" }}>
-            {String(value)}
+            {value ? String(value) : (k8sInfo.has(rowData.service_id) ? "K8S" : "—")}
           </span>
         </div>
       ),
@@ -1158,7 +1238,9 @@ export const InfrastructurePanel: React.FC = () => {
                 <Flex alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={8}>
                   <Flex alignItems="baseline" gap={8} flexWrap="wrap">
                     <Heading level={5} style={{ margin: 0 }}>
-                      {activeRow.process_exe} ({activeRow.tech_type})
+                      {activeRow.process_exe
+                        ? `${activeRow.process_exe}${activeRow.tech_type ? ` (${activeRow.tech_type})` : ""}`
+                        : (serviceNameMap.get(activeRow.service_id) ?? activeRow.service_id)}
                     </Heading>
                     {serviceNameMap.get(activeRow.service_id) && (
                       <span style={{ fontSize: "0.8em", color: "#c8ccd4" }}>

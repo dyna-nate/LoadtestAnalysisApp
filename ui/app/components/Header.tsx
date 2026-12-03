@@ -199,7 +199,8 @@ export const Header = () => {
                   disabled={isLoading}
                 >
                   <Select.Trigger placeholder="Project..." width="full" />
-                  <Select.Content>
+                  <Select.Content width="min(640px, 90vw)">
+                    <Select.Filter />
                     {projectNames.map((name) => (
                       <Select.Option key={name} value={name}>
                         {name}
@@ -215,7 +216,8 @@ export const Header = () => {
                   disabled={isLoading}
                 >
                   <Select.Trigger placeholder="Scenario..." width="full" />
-                  <Select.Content>
+                  <Select.Content width="min(640px, 90vw)">
+                    <Select.Filter />
                     {scenarioNames.map((name) => (
                       <Select.Option key={name} value={name}>
                         {name}
